@@ -4,17 +4,18 @@ name: Deploy Production via SSH
 #   web/dist/*     →  ${PROD_SFTP_REMOTE_ROOT}/     (typically public_html/)
 #   server-php/*   →  ${PROD_SFTP_REMOTE_ROOT}/api/ (CodeIgniter front controller)
 #
-# api/.env is NEVER deployed from CI — existing server .env is backed up before
-# api/ is replaced and restored immediately after. The one line a deploy writes
-# into it is CONSOLE_CRON_MONITOR_KEY (step "Scheduled jobs", from the repo
-# secret of that name); nothing else in it is touched.
+# api/.env (and any api/.env.* copy beside it) and api/writable/ are NEVER deployed, moved or
+# removed: the API step replaces every other entry of api/ around them. The one line a deploy
+# writes into .env is CONSOLE_CRON_MONITOR_KEY (step "Scheduled jobs", from the repo secret of
+# that name); nothing else in it is touched.
 
 on:
   workflow_dispatch:
 
 concurrency:
   group: deploy-production-build
-  cancel-in-progress: true
+  # Never stop a deploy half-way through the switch; a second one waits.
+  cancel-in-progress: false
 
 # Least privilege: the job only reads the repository (deploys go over SSH with their own key).
 permissions:
@@ -130,6 +131,10 @@ jobs:
           ssh -T cpanel-prod "test -f '${DEPLOY_ROOT}/index.html'"
           echo "index.html confirmed in ${DEPLOY_ROOT}/"
 
+      # api/writable (uploads, sessions, logs) and api/.env are runtime state: they stay where they are, with
+      # their inode, mode and label. The release is unpacked and checked beside api/, then each other entry is
+      # switched by rename, so a failed upload changes nothing and an interrupted switch is completed by the
+      # next deploy. tests/ is dev-only and is not deployed.
       - name: Deploy API (server-php → public_html/api)
         run: |
           set -euo pipefail
@@ -137,47 +142,43 @@ jobs:
           tar -C server-php \
             --exclude='./.env' \
             --exclude='./.git' \
-            --exclude='./writable/logs' \
-            --exclude='./writable/cache' \
-            --exclude='./writable/session' \
-            --exclude='./writable/uploads' \
+            --exclude='./writable' \
+            --exclude='./tests' \
             -czf api.tgz .
           ls -lh api.tgz
-          timeout 600 scp -F "$HOME/.ssh/config" -o BatchMode=yes \
-            api.tgz "cpanel-prod:${DEPLOY_ROOT}/api.tgz"
-          echo "Extracting into ${DEPLOY_ROOT}/api/ ..."
-          ssh -T cpanel-prod "set -e
+          timeout 600 ssh -T cpanel-prod "set -eu
             cd '${DEPLOY_ROOT}'
-            test -f api.tgz
-            PRESERVE_ENV='.build-api.env.preserve'
-            if [ -f api/.env ]; then
-              cp -a api/.env \"\$PRESERVE_ENV\"
-              echo 'Backed up api/.env — deploy will not modify production secrets'
-            fi
-            rm -rf api.staging
-            mkdir -p api.staging/writable/logs api.staging/writable/cache api.staging/writable/session api.staging/writable/uploads
-            if tar -xzf api.tgz -C api.staging; then
-              echo 'Extracted with tar -xzf'
-            elif gzip -dc api.tgz | tar -xf - -C api.staging; then
-              echo 'Extracted with gzip | tar'
-            else
-              echo 'ERROR: Could not extract api.tgz on server'
-              exit 1
-            fi
-            rm -f api.staging/.env 2>/dev/null || true
-            rm -rf api
-            mv api.staging api
-            if [ -f \"\$PRESERVE_ENV\" ]; then
-              cp -a \"\$PRESERVE_ENV\" api/.env
-              rm -f \"\$PRESERVE_ENV\"
-              chmod 600 api/.env 2>/dev/null || true
-              echo 'Restored api/.env unchanged — deploy did not modify .env'
-            fi
-            rm -f api.tgz
-            test -f api/index.php || { echo 'ERROR: api/index.php missing'; exit 1; }
-            test -f api/.htaccess || { echo 'ERROR: api/.htaccess missing'; exit 1; }
-            test -f api/.env || { echo 'ERROR: api/.env missing after deploy — create on server before re-running'; exit 1; }
-            ls -la api | head -20"
+            test -f api/.env || { echo 'ERROR: api/.env missing on server — create it before deploying; nothing was changed'; exit 1; }
+            [ -d api/writable ] || mkdir -m 755 api/writable
+            rm -rf .api.staging
+            mkdir .api.staging
+            tar -xzf - -C .api.staging
+            for f in index.php .htaccess spark app vendor/codeigniter4/framework bin/ops/find-php.sh; do
+              test -e \".api.staging/\$f\" || { echo \"ERROR: \$f missing from the upload; nothing was changed\"; exit 1; }
+            done
+            rm -rf .api.staging/.env .api.staging/writable .api.previous
+            trap '' HUP INT TERM PIPE
+            mkdir .api.previous
+            for path in api/* api/.[!.]*; do
+              name=\"\${path#api/}\"
+              case \"\$name\" in
+                writable|.env) continue ;;
+                .env.example) ;;
+                .env.*) continue ;;
+              esac
+              if [ ! -e \".api.staging/\$name\" ] && { [ -e \"\$path\" ] || [ -L \"\$path\" ]; }; then mv \"\$path\" .api.previous/; fi
+            done
+            for path in .api.staging/* .api.staging/.[!.]*; do
+              [ -e \"\$path\" ] || continue
+              name=\"\${path#.api.staging/}\"
+              if [ -e \"api/\$name\" ] || [ -L \"api/\$name\" ]; then mv \"api/\$name\" .api.previous/; fi
+              mv \"\$path\" api/
+            done
+            rmdir .api.staging
+            chmod 600 api/.env
+            rm -rf .api.previous
+            test -f api/index.php && test -f api/.htaccess && test -f api/.env
+            echo 'api/ switched; api/.env and api/writable kept as they were'" < api.tgz
           echo "server-php deployed as ${DEPLOY_ROOT}/api/"
 
       - name: Migrate database and seed superadmin
@@ -193,9 +194,8 @@ jobs:
           set -e
           cd '${DEPLOY_ROOT}/api'
           test -d vendor/codeigniter4/framework || { echo 'ERROR: vendor/ missing on server — CI should bundle composer output'; exit 1; }
-          mkdir -p writable/cache writable/session writable/logs writable/uploads
-          chmod -R 775 writable/cache writable/session writable/logs writable/uploads 2>/dev/null || \
-            chmod -R 777 writable/cache writable/session writable/logs writable/uploads
+          # Existing folders and files keep their own modes (the web server's user owns them).
+          for d in cache session logs uploads; do [ -d "writable/\$d" ] || mkdir -m 775 "writable/\$d"; done
           if [ ! -f .env ]; then
             echo 'ERROR: missing api/.env on server — create from .env.example before deploy'
             exit 1
